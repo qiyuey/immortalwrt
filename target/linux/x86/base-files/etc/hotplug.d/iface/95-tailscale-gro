@@ -1,0 +1,64 @@
+#!/bin/sh
+# Tailscale subnet router UDP GRO optimization (Intel igc + PPPoE).
+# Do not resize NIC rings on interface up (igc resets carrier on ethtool -G).
+(
+	case "$ACTION:$INTERFACE" in
+		ifup:lan)
+			DEVS="eth0"
+			;;
+		ifup:wan)
+			DEVS="eth1 pppoe-wan"
+			;;
+		*)
+			exit 0
+			;;
+	esac
+
+	command -v tailscaled >/dev/null 2>&1 || exit 0
+	command -v ethtool >/dev/null 2>&1 || exit 0
+
+	TAG="tailscale-gro"
+
+	configure_gro() {
+		local dev="$1"
+		local features result
+
+		[ -d "/sys/class/net/$dev" ] || return 0
+
+		features="$(ethtool -k "$dev" 2>/dev/null)" || {
+			logger -t "$TAG" "Cannot read features on $dev"
+			return 0
+		}
+
+		echo "$features" | grep -q "^rx-udp-gro-forwarding:" || return 0
+		echo "$features" | grep -q "^rx-gro-list:" || return 0
+
+		if echo "$features" | grep -q "^rx-udp-gro-forwarding: on" &&
+		   echo "$features" | grep -q "^rx-gro-list: off"; then
+			return 0
+		fi
+
+		if echo "$features" | grep -Eq "^(rx-udp-gro-forwarding: off|rx-gro-list: on) \[fixed\]"; then
+			return 0
+		fi
+
+		if ! result="$(ethtool -K "$dev" rx-udp-gro-forwarding on rx-gro-list off 2>&1)"; then
+			logger -t "$TAG" "Failed on $dev: $result"
+			return 0
+		fi
+
+		features="$(ethtool -k "$dev" 2>/dev/null)"
+		if echo "$features" | grep -q "^rx-udp-gro-forwarding: on" &&
+		   echo "$features" | grep -q "^rx-gro-list: off"; then
+			logger -t "$TAG" "UDP GRO forwarding enabled on $dev"
+		else
+			logger -t "$TAG" "UDP GRO verification failed on $dev"
+		fi
+	}
+
+	for dev in $DEVS; do
+		configure_gro "$dev"
+	done
+
+	exit 0
+)
